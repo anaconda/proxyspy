@@ -6,8 +6,13 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
 
+# No token permissions by default; each job requests what it needs.
+permissions: {}
+
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -17,6 +22,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0 # Fetch all history for tags
+        persist-credentials: false
 
     - name: Set up conda
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
@@ -62,6 +68,8 @@ jobs:
         retention-days: 1
 
   test:
+    permissions:
+      contents: read
     needs: build
     defaults:
       run:
@@ -75,6 +83,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Set up conda
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
@@ -119,8 +129,11 @@ jobs:
         proxyspy --debug --return-code 200 --return-data "hello" -- \
           python -c 'import urllib.request; urllib.request.urlopen("https://httpbingo.org")'
 
+  # Publishing runs only for pushes to main and version tags, never for pull
+  # requests, so pull request runs get no secrets.
   publish:
     needs: test
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -128,11 +141,12 @@ jobs:
     steps:
     - name: Determine if we are actually publishing
       id: set-mode
+      env:
+        ANACONDA_CHANNEL: ${{ secrets.ANACONDA_CHANNEL }}
+        ANACONDA_TOKEN: ${{ secrets.ANACONDA_TOKEN }}
+        PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
       run: |
-        if [ ${{ github.event_name }} = "pull_request" ]; then
-          echo "Pull request; running in dry run mode."
-          echo "label=dry-run" >> $GITHUB_OUTPUT
-        elif [[ ${{ github.ref }} = refs/tags/* ]]; then
+        if [[ "$GITHUB_REF" = refs/tags/* ]]; then
           echo "Tagged version; publishing to conda and PyPi."
           echo "label=main" >> $GITHUB_OUTPUT
         else
@@ -140,18 +154,12 @@ jobs:
           echo "label=dev" >> $GITHUB_OUTPUT
         fi
         error=no
-        if [ -z "${{ secrets.ANACONDA_CHANNEL }}" ]; then
-          echo "ERROR: missing the ANACONDA_CHANNEL secret"
-          error=yes
-        fi
-        if [ -z "${{ secrets.ANACONDA_TOKEN }}" ]; then
-          echo "ERROR: missing the ANACONDA_TOKEN secret"
-          error=yes
-        fi
-        if [ -z "${{ secrets.PYPI_API_TOKEN }}" ]; then
-          echo "ERROR: missing the PYPI_API_TOKEN secret"
-          error=yes
-        fi
+        for name in ANACONDA_CHANNEL ANACONDA_TOKEN PYPI_API_TOKEN; do
+          if [ -z "${!name}" ]; then
+            echo "ERROR: missing the $name secret"
+            error=yes
+          fi
+        done
         if [ $error = yes ]; then
           echo "Populate these secrets before proceeding."
           false
@@ -185,9 +193,7 @@ jobs:
         LABEL: ${{ steps.set-mode.outputs.label }}
       run: |
         command=check
-        if [ "$LABEL" = dry-run ]; then
-          echo "Pull request; NOT publishing to PyPi."
-        elif [ "$LABEL" = dev ]; then
+        if [ "$LABEL" = dev ]; then
           echo "Untagged build; NOT publishing to PyPi."
         else
           echo "Tagged build; publishing to PyPi."
@@ -201,12 +207,7 @@ jobs:
         LABEL: ${{ steps.set-mode.outputs.label }}
         USER: ${{ secrets.ANACONDA_CHANNEL }}
       run: |
-        if [ "$LABEL" = dry-run ]; then
-          echo "Pull request; NOT publishing to the channel '$USER'."
-          anaconda --help
-        else
-          echo "Publishing to conda: channel '$USER', label '$LABEL'."
-          find dist/conda -name "*.tar.bz2" -o -name "*.conda" | while read file; do
-            anaconda upload --force -u "$USER" -l "$LABEL" "$file"
-          done
-        fi
+        echo "Publishing to conda: channel '$USER', label '$LABEL'."
+        find dist/conda -name "*.tar.bz2" -o -name "*.conda" | while read file; do
+          anaconda upload --force -u "$USER" -l "$LABEL" "$file"
+        done
